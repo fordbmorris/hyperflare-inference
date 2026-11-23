@@ -1185,6 +1185,14 @@ impl<'a> Worker<'a> {
     }
 
     fn idle_wait(&self) -> std::time::Duration {
+        if self
+            .store
+            .as_ref()
+            .is_some_and(|store| store.stats().inbound_in_flight > 0)
+            || self.scheduler.stats().inbound_waiting > 0
+        {
+            return std::time::Duration::from_micros(50);
+        }
         let now = std::time::Instant::now();
         if self
             .pending

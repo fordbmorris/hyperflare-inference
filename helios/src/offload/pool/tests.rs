@@ -126,9 +126,10 @@ fn peer_registration_budget_fails_startup() {
             [3; 32],
             vec![flare_selene::testing::geometry(64, &[("kv", 4096)], 4096)],
             vec![(0, 0)],
-            1,
-            0,
-            Some((1, 2)),
+            super::super::PrepareInputs {
+                shard: Some((1, 2)),
+                ..Default::default()
+            },
         )
         .unwrap();
         let super::super::Preparation::Store(resources) = &mut prepared else {

@@ -907,15 +907,19 @@ impl NativeModel {
             .cluster
             .as_ref()
             .map(|cluster| (cluster.rank, cluster.world));
+        let integrated = self.ranks.iter().any(|rank| rank.integrated);
         let prepared = crate::offload::prepare_with_inputs(
             &options.prefix_cache,
             root,
             identity,
             geometry,
             contexts,
-            max_active,
-            staging,
-            shard,
+            crate::offload::PrepareInputs {
+                max_active,
+                input_staging: staging,
+                shard,
+                integrated,
+            },
         )?;
         let summary = self.offload.attach(prepared, &crate::offload::transfer::Copiers)?;
         phase.finish(summary);

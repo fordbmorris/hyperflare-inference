@@ -652,6 +652,7 @@ impl NativeModel {
                 active,
                 staging != 0,
                 capture.then_some(minimum_pages),
+                integrated > 0,
             )?;
             let index = if staging == 0 {
                 0

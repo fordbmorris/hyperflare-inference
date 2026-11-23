@@ -36,9 +36,11 @@ fn prepare_with_inputs(
         identity,
         geometry,
         contexts,
-        1,
-        inputs,
-        shard,
+        PrepareInputs {
+            input_staging: inputs,
+            shard,
+            ..Default::default()
+        },
         &crate::testing::IdentityRegistrar,
     )
 }
@@ -112,7 +114,7 @@ fn without_a_pool_nothing_for_it_is_budgeted_or_built() {
     let layout = Layout::new(&[crate::testing::geometry(64, &[("kv", 4096)], 4096)]).unwrap();
     assert_eq!(
         PrefixCacheOffload::default()
-            .headroom_with_inputs(1, &layout, 1, false, None)
+            .headroom_with_inputs(1, &layout, 1, false, None, false)
             .unwrap(),
         (0, 0)
     );
@@ -124,16 +126,26 @@ fn without_a_pool_nothing_for_it_is_budgeted_or_built() {
         pool: Some(pool("host:7000")),
         ..tiers.clone()
     };
-    let (device, host) = tiers.headroom_with_inputs(1, &layout, 1, false, None).unwrap();
+    let (device, host) = tiers
+        .headroom_with_inputs(1, &layout, 1, false, None, false)
+        .unwrap();
     // Static headroom covers the copier; Hello's regions are budgeted at startup.
     assert_eq!(
-        pooled.headroom_with_inputs(1, &layout, 1, false, None).unwrap(),
+        pooled
+            .headroom_with_inputs(1, &layout, 1, false, None, false)
+            .unwrap(),
         (device + STORE_DEVICE_MARGIN_BYTES, host)
     );
     // A pool shares what the CPU reads, so its memory is mapped whole by the device
     // instead of split across ranks.
-    let split = tiers.headroom_with_inputs(2, &layout, 1, false, None).unwrap().0;
-    let whole = pooled.headroom_with_inputs(2, &layout, 1, false, None).unwrap().0;
+    let split = tiers
+        .headroom_with_inputs(2, &layout, 1, false, None, false)
+        .unwrap()
+        .0;
+    let whole = pooled
+        .headroom_with_inputs(2, &layout, 1, false, None, false)
+        .unwrap()
+        .0;
     assert!(whole > split + STORE_DEVICE_MARGIN_BYTES, "{whole} {split}");
     let alone = PrefixCacheOffload {
         pool: Some(pool("host:7000")),
@@ -141,7 +153,9 @@ fn without_a_pool_nothing_for_it_is_budgeted_or_built() {
     };
     assert!(alone.enabled());
     assert_eq!(
-        alone.headroom_with_inputs(1, &layout, 1, false, None).unwrap(),
+        alone
+            .headroom_with_inputs(1, &layout, 1, false, None, false)
+            .unwrap(),
         (STORE_DEVICE_MARGIN_BYTES, 0)
     );
 }
@@ -295,13 +309,17 @@ fn memory_headroom_accounts_for_warm_slots_and_intake() {
     };
     let mut options = PrefixCacheOffload::default();
     assert_eq!(
-        options.headroom_with_inputs(2, &layout, 1, false, None).unwrap(),
+        options
+            .headroom_with_inputs(2, &layout, 1, false, None, false)
+            .unwrap(),
         (0, 0)
     );
     let intake = intake_slots(&layout, 1) as u64 * layout.page_record_bytes;
     options.memory_bytes = Some(16 << 30);
     assert_eq!(
-        options.headroom_with_inputs(2, &layout, 1, false, None).unwrap(),
+        options
+            .headroom_with_inputs(2, &layout, 1, false, None, false)
+            .unwrap(),
         (
             ((16u64 << 30) + intake).div_ceil(2).div_ceil(512) + STORE_DEVICE_MARGIN_BYTES,
             (16 << 30) + intake
@@ -310,19 +328,23 @@ fn memory_headroom_accounts_for_warm_slots_and_intake() {
     options.disk = Some("records".into());
     let host = (16u64 << 30) + intake;
     assert_eq!(
-        options.headroom_with_inputs(2, &layout, 1, false, None).unwrap(),
+        options
+            .headroom_with_inputs(2, &layout, 1, false, None, false)
+            .unwrap(),
         (host.div_ceil(512) + STORE_DEVICE_MARGIN_BYTES, host)
     );
     options.memory_bytes = Some(0);
     assert_eq!(
-        options.headroom_with_inputs(2, &layout, 1, false, None).unwrap(),
+        options
+            .headroom_with_inputs(2, &layout, 1, false, None, false)
+            .unwrap(),
         (intake.div_ceil(512) + STORE_DEVICE_MARGIN_BYTES, intake)
     );
     options.memory_bytes = Some(16 << 30);
     options.disk_limit = Some(0);
     assert_eq!(
         options
-            .headroom_with_inputs(2, &layout, 1, false, None)
+            .headroom_with_inputs(2, &layout, 1, false, None, false)
             .unwrap()
             .1,
         (16 << 30) + intake
@@ -352,7 +374,9 @@ fn ordinary_input_share_preserves_mapping() {
         ..Default::default()
     };
     let ordinary = input_memory_bytes(1 << 30, true);
-    let (device, host) = options.headroom_with_inputs(2, &layout, 1, true, None).unwrap();
+    let (device, host) = options
+        .headroom_with_inputs(2, &layout, 1, true, None, false)
+        .unwrap();
     let intake = intake_slots(&layout, 1) as u64 * layout.page_record_bytes;
     assert_eq!(host, (1 << 30) + intake);
     assert_eq!(
@@ -371,12 +395,17 @@ fn intake_warning_reports_shrinkage_and_the_required_memory() {
         ..Default::default()
     };
     let build = |options: &PrefixCacheOffload| {
-        let Preparation::Store(prepared) = prepare(
+        let Preparation::Store(prepared) = super::prepare_with_inputs(
             options,
             std::path::Path::new("model.safetensors"),
             [0; 32],
             geometry.clone(),
             vec![(0, 0)],
+            PrepareInputs {
+                max_active: 32,
+                ..Default::default()
+            },
+            &crate::testing::IdentityRegistrar,
         )
         .unwrap() else {
             panic!("no store")
@@ -428,7 +457,7 @@ fn pool_only_sizes_registered_capture_and_headroom_for_local_ranks() {
         let registrar = crate::testing::TrackingRegistrar::default();
         let Preparation::Store(prepared) = super::prepare_with_inputs(
             &options, "unused".as_ref(), [0; 32], ranks, vec![(0, 0), (1, 1)],
-            4, 0, None, &registrar,
+            PrepareInputs { max_active: 4, ..Default::default() }, &registrar,
         ).unwrap() else {
             panic!("missing capture buffer");
         };
@@ -442,7 +471,7 @@ fn pool_only_sizes_registered_capture_and_headroom_for_local_ranks() {
         assert_eq!(prepared.warm_bytes, 0);
         assert!(prepared.intake_warning(4).is_none());
         assert!(prepared.summary().contains(&format!("pool only: capture buffer {}", gibibytes(bytes))));
-        assert_eq!(options.headroom_with_inputs(2, layout, 4, false, Some(pages)).unwrap(),
+        assert_eq!(options.headroom_with_inputs(2, layout, 4, false, Some(pages), false).unwrap(),
             (2 * STORE_DEVICE_MARGIN_BYTES + bytes.div_ceil(512), bytes));
     }
 }
@@ -594,9 +623,10 @@ fn intake_sizes_active_rows_and_rounds_warm_memory_down() {
         [0; 32],
         geometry,
         vec![(0, 0)],
-        active,
-        0,
-        None,
+        PrepareInputs {
+            max_active: active,
+            ..Default::default()
+        },
         &crate::testing::IdentityRegistrar,
     )
     .unwrap() else {
@@ -616,9 +646,129 @@ fn intake_shrinks_to_two_full_windows_without_refusing() {
         memory_bytes: Some(memory),
         ..Default::default()
     };
-    let (_, host) = options.headroom_with_inputs(1, &layout, 64, false, None).unwrap();
+    let (_, host) = options
+        .headroom_with_inputs(1, &layout, 64, false, None, false)
+        .unwrap();
     assert_eq!(
         host - memory,
         intake_slots(&layout, 1) as u64 * layout.page_record_bytes
     );
+}
+
+#[test]
+fn integrated_disk_only_bounds_intake_without_warning_and_preserves_other_modes() {
+    let geometry = vec![crate::testing::geometry(64, &[("kv", 4096)], 5 * 4096)];
+    let layout = Layout::new(&geometry).unwrap();
+    let active = 32;
+    let bounded = intake_slots(&layout, 1);
+    let full = intake_slots(&layout, active);
+    assert!(bounded < full);
+
+    let directory = test_directory();
+    let disk_only = PrefixCacheOffload {
+        memory_bytes: Some(0),
+        disk: Some(directory.clone()),
+        disk_limit: Some(1 << 30),
+        ..Default::default()
+    };
+    assert!(disk_only.disk_only());
+    let (device, host) = disk_only
+        .headroom_with_inputs(1, &layout, active, false, None, true)
+        .unwrap();
+    let bounded_bytes = bounded as u64 * layout.page_record_bytes;
+    assert_eq!(host, bounded_bytes);
+    assert_eq!(device, bounded_bytes.div_ceil(512) + STORE_DEVICE_MARGIN_BYTES);
+
+    // Even under a zero host budget, integrated disk-only lands at its two-window target
+    // with no shrink warning, whereas discrete disk-only shrinks to the same floor and warns.
+    let Preparation::Store(prepared) = super::prepare_inner(
+        &disk_only,
+        [0; 32],
+        geometry.clone(),
+        vec![(0, 0)],
+        PrepareInputs {
+            max_active: active,
+            integrated: true,
+            ..Default::default()
+        },
+        Some(0),
+        &crate::testing::IdentityRegistrar,
+    )
+    .unwrap() else {
+        panic!("no disk store")
+    };
+    assert_eq!(prepared.required_intake, bounded);
+    assert!(prepared.intake_warning(active).is_none());
+    let integrated_pool = prepared.memory_pool.as_ref().unwrap();
+    assert_eq!(
+        (integrated_pool.slot_count(), integrated_pool.intake_slots()),
+        (bounded, bounded)
+    );
+    drop(prepared);
+
+    let Preparation::Store(discrete_shrunk) = super::prepare_inner(
+        &disk_only,
+        [0; 32],
+        geometry,
+        vec![(0, 0)],
+        PrepareInputs {
+            max_active: active,
+            integrated: false,
+            ..Default::default()
+        },
+        Some(0),
+        &crate::testing::IdentityRegistrar,
+    )
+    .unwrap() else {
+        panic!("no discrete disk store")
+    };
+    assert_eq!(discrete_shrunk.required_intake, full);
+    assert!(discrete_shrunk.intake_warning(active).is_some());
+    drop(discrete_shrunk);
+
+    // Discrete GPUs, nonzero warm memory, disabled disk_limit = 0, and pool-only capture
+    // keep concurrency-scaled or capture-chain sizing.
+    let (_, discrete_host) = disk_only
+        .headroom_with_inputs(1, &layout, active, false, None, false)
+        .unwrap();
+    assert_eq!(discrete_host, full as u64 * layout.page_record_bytes);
+
+    let warm_bytes = 16 * layout.page_record_bytes;
+    let warm_and_disk = PrefixCacheOffload {
+        memory_bytes: Some(warm_bytes),
+        disk: Some(directory.clone()),
+        disk_limit: Some(1 << 30),
+        ..Default::default()
+    };
+    assert!(!warm_and_disk.disk_only());
+    let (_, warm_host) = warm_and_disk
+        .headroom_with_inputs(1, &layout, active, false, None, true)
+        .unwrap();
+    assert_eq!(warm_host, warm_bytes + full as u64 * layout.page_record_bytes);
+
+    let disabled_disk = PrefixCacheOffload {
+        disk_limit: Some(0),
+        ..disk_only
+    };
+    assert!(!disabled_disk.disk_only());
+    assert_eq!(
+        disabled_disk
+            .headroom_with_inputs(1, &layout, active, false, None, true)
+            .unwrap(),
+        (0, 0)
+    );
+
+    let pool_only = PrefixCacheOffload {
+        memory_bytes: Some(0),
+        pool: Some(pool("unix:/run/selene.sock")),
+        ..Default::default()
+    };
+    let pages = 32u64;
+    let (_, pool_host) = pool_only
+        .headroom_with_inputs(1, &layout, active, false, Some(pages), true)
+        .unwrap();
+    let expected_capture = full.max(pages as usize + layout.row_slots()) as u64 * layout.page_record_bytes;
+    assert_eq!(pool_host, expected_capture);
+
+    std::fs::remove_dir_all(directory).unwrap();
 }

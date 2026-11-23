@@ -2954,9 +2954,10 @@ fn offload_startup_and_restore_cover_every_tier_combination() {
                     [7; 32],
                     geometry.clone(),
                     vec![(0, 0)],
-                    8,
-                    0,
-                    None,
+                    flare_selene::offload::PrepareInputs {
+                        max_active: 8,
+                        ..Default::default()
+                    },
                     registrar.as_ref(),
                 )
                 .unwrap();

@@ -60,6 +60,12 @@ impl PrefixCacheOffload {
             && (self.disk.is_none() || self.disk_limit == Some(0))
     }
 
+    pub fn disk_only(&self) -> bool {
+        self.memory_bytes.unwrap_or(0) == 0
+            && self.disk.is_some()
+            && self.disk_limit != Some(0)
+    }
+
     /// `local_pages` is the largest GPU page capacity when all ranks share this process.
     pub fn headroom_with_inputs(
         &self,
@@ -68,7 +74,50 @@ impl PrefixCacheOffload {
         max_active: usize,
         inputs: bool,
         local_pages: Option<u64>,
+        integrated: bool,
     ) -> Result<(u64, u64)> {
+        if !self.enabled() {
+            return Ok((0, 0));
+        }
+        let memory = self.memory_bytes.unwrap_or(0);
+        let disk = self.disk.is_some() && self.disk_limit != Some(0);
+        let capture = local_pages.filter(|_| self.pool_only());
+        let host_budget = if capture.is_some() {
+            Some(host_pool_budget(0)?)
+        } else if memory != 0 || disk {
+            Some(host_pool_budget(memory)?)
+        } else {
+            None
+        };
+        self.headroom_for_budget(
+            ranks,
+            layout,
+            PrepareInputs {
+                max_active,
+                input_staging: u64::from(inputs),
+                shard: None,
+                integrated,
+            },
+            local_pages,
+            host_budget,
+        )
+    }
+
+    fn headroom_for_budget(
+        &self,
+        ranks: usize,
+        layout: &Layout,
+        inputs: PrepareInputs,
+        local_pages: Option<u64>,
+        host_budget: Option<u64>,
+    ) -> Result<(u64, u64)> {
+        let PrepareInputs {
+            max_active,
+            input_staging,
+            shard: _,
+            integrated,
+        } = inputs;
+        let inputs = input_staging != 0;
         if !self.enabled() {
             return Ok((0, 0));
         }
@@ -78,14 +127,14 @@ impl PrefixCacheOffload {
         let intake = if let Some(pages) = capture {
             let chain = pages.checked_add(layout.row_slots() as u64)
                 .ok_or("pool capture slot count overflow")?;
-            let budget = host_pool_budget(0)? / layout.page_record_bytes;
+            let budget = host_budget.unwrap_or(0) / layout.page_record_bytes;
             if chain > budget {
                 return Err("host budget cannot hold a full pool capture".into());
             }
             chain.max(intake_slots(layout, max_active) as u64).min(budget)
         } else if memory != 0 || disk {
-            intake_slots(layout, max_active)
-                .min((host_pool_budget(memory)? / layout.page_record_bytes) as usize)
+            target_intake_slots(layout, max_active, self.disk_only(), integrated)
+                .min((host_budget.unwrap_or(0) / layout.page_record_bytes) as usize)
                 .max(intake_slots(layout, 1)) as u64
         } else {
             0
@@ -121,6 +170,25 @@ impl PrefixCacheOffload {
 /// Slots for two publication bursts and two streaming windows.
 pub fn intake_slots(layout: &Layout, max_active: usize) -> usize {
     2 * max_active * layout.row_slots() + 2 * slab::WINDOW_PAGES
+}
+
+/// Target intake slot count for local tiers before clamping to the host budget
+/// and the `intake_slots(layout, 1)` two-window floor.
+///
+/// Disk-only offload on an integrated-memory device (`CU_DEVICE_ATTRIBUTE_INTEGRATED`)
+/// shares physical RAM with the GPU KV cache, so it targets two streaming windows and
+/// two continuation rows (`intake_slots(layout, 1)`) rather than scaling with `max_active`.
+pub fn target_intake_slots(
+    layout: &Layout,
+    max_active: usize,
+    disk_only: bool,
+    integrated: bool,
+) -> usize {
+    if integrated && disk_only {
+        intake_slots(layout, 1)
+    } else {
+        intake_slots(layout, max_active)
+    }
 }
 
 /// Transfer streams, events, and their driver allocations on each GPU; eight streams
@@ -194,6 +262,31 @@ pub struct Resolved {
     pub disk_limit: u64,
 }
 
+/// Runtime sizing and topology inputs for [`prepare_with_inputs`].
+#[derive(Clone, Copy, Debug)]
+pub struct PrepareInputs {
+    /// Maximum concurrent active sequences (`max_active`) for intake row sizing.
+    pub max_active: usize,
+    /// Bounded ordinary-memory bytes reserved for serialized prepared inputs (`0` when text-only).
+    pub input_staging: u64,
+    /// Local `(rank, world)` identity when multi-host ranks run in separate processes.
+    pub shard: Option<(usize, usize)>,
+    /// Whether any local rank's device reports integrated memory (`CU_DEVICE_ATTRIBUTE_INTEGRATED`);
+    /// bounds disk-only intake on shared-memory GPUs.
+    pub integrated: bool,
+}
+
+impl Default for PrepareInputs {
+    fn default() -> Self {
+        Self {
+            max_active: 1,
+            input_staging: 0,
+            shard: None,
+            integrated: false,
+        }
+    }
+}
+
 /// Host resources the loader prepares once per process and the model worker
 /// turns into a store: registered pools, the scanned record directory, and
 /// every rank's geometry and CUDA context.
@@ -209,6 +302,7 @@ pub struct Prepared {
     pub contexts: Vec<(usize, i32)>,
     pub memory_pool: Option<slab::SlabPool>,
     pub warm_bytes: u64,
+    required_intake: usize,
     rank_process: bool,
     pub scanned: Vec<record::Scanned>,
     pub directory_lock: Option<record::DirectoryLock>,
@@ -252,7 +346,7 @@ impl Prepared {
         if pool.intake_slots() == 0 {
             return None;
         }
-        let required = intake_slots(&self.layout, max_concurrency);
+        let required = self.required_intake;
         (pool.intake_slots() < required).then(|| {
             let bytes = required as u64 * self.layout.page_record_bytes;
             format!(
@@ -402,7 +496,13 @@ pub fn prepare(
     registrar: &dyn crate::HostRegistrar,
 ) -> Result<Preparation> {
     prepare_with_inputs(
-        options, core, identity, geometry, contexts, 1, 0, None, registrar,
+        options,
+        core,
+        identity,
+        geometry,
+        contexts,
+        PrepareInputs::default(),
+        registrar,
     )
 }
 
@@ -412,15 +512,31 @@ pub fn prepare_with_inputs(
     identity: [u8; 32],
     geometry: Vec<CacheGeometry>,
     contexts: Vec<(usize, i32)>,
-    max_active: usize,
-    input_staging: u64,
-    shard: Option<(usize, usize)>,
+    inputs: PrepareInputs,
     registrar: &dyn crate::HostRegistrar,
 ) -> Result<Preparation> {
+    let _ = core;
+    prepare_inner(options, identity, geometry, contexts, inputs, None, registrar)
+}
+
+fn prepare_inner(
+    options: &PrefixCacheOffload,
+    identity: [u8; 32],
+    geometry: Vec<CacheGeometry>,
+    contexts: Vec<(usize, i32)>,
+    inputs: PrepareInputs,
+    host_budget: Option<u64>,
+    registrar: &dyn crate::HostRegistrar,
+) -> Result<Preparation> {
+    let PrepareInputs {
+        max_active,
+        input_staging,
+        shard,
+        integrated,
+    } = inputs;
     if !options.enabled() {
         return Ok(Preparation::None("disabled".to_owned()));
     }
-    let _ = core;
     let layout = Layout::new(&geometry)?;
     let fingerprint = match (shard, geometry.as_slice()) {
         (None, _) => geometry::fingerprint(&geometry),
@@ -466,6 +582,13 @@ pub fn prepare_with_inputs(
         notes.insert(0, "disabled".to_owned());
         return Ok(Preparation::None(notes.join("; ")));
     }
+    let effective = PrefixCacheOffload {
+        disk: directory.clone(),
+        disk_limit: Some(disk_limit),
+        ..options.clone()
+    };
+    let required_intake =
+        target_intake_slots(&layout, max_active, effective.disk_only(), integrated);
     let directory_lock = directory
         .as_deref()
         .map(record::DirectoryLock::acquire)
@@ -477,21 +600,31 @@ pub fn prepare_with_inputs(
     let input_memory = input_memory_bytes(memory_bytes, input_staging != 0);
     let checkpoint_memory = memory_bytes - input_memory;
     let local_pages = geometry.iter().map(|rank| rank.page_capacity).max().filter(|_| shard.is_none());
-    let capture = local_pages.is_some() && options.pool_only();
+    let capture = local_pages.is_some() && effective.pool_only();
     let memory_pool = (capture || checkpoint_memory != 0 || directory.is_some())
         .then(|| {
-            let (_, host) = options.headroom_with_inputs(
-                contexts.len(),
-                &layout,
-                max_active,
-                input_staging != 0,
-                local_pages,
-            )?;
+            let (_, host) = match host_budget {
+                Some(budget) => effective.headroom_for_budget(
+                    contexts.len(),
+                    &layout,
+                    inputs,
+                    local_pages,
+                    Some(budget),
+                )?,
+                None => effective.headroom_with_inputs(
+                    contexts.len(),
+                    &layout,
+                    max_active,
+                    input_staging != 0,
+                    local_pages,
+                    integrated,
+                )?,
+            };
             let transfer_slots = (host - memory_bytes) / layout.page_record_bytes;
             let intake = if capture { 0 } else { transfer_slots as usize };
             let bytes = (checkpoint_memory / layout.page_record_bytes + transfer_slots) * layout.page_record_bytes;
             // Shared records must be readable by the CPU.
-            let pool = if directory.is_none() && options.pool.is_none() {
+            let pool = if directory.is_none() && effective.pool.is_none() {
                 slab::SlabPool::sized_by_rank(&layout, bytes, intake, &contexts, registrar)?
             } else {
                 let mut pool = slab::SlabPool::sized(&layout, bytes, intake)?;
@@ -536,6 +669,7 @@ pub fn prepare_with_inputs(
         contexts,
         memory_pool,
         warm_bytes: checkpoint_memory,
+        required_intake,
         rank_process: shard.is_some(),
         scanned,
         directory_lock,
@@ -574,6 +708,7 @@ pub fn open(prepared: Prepared, factory: &dyn CopierFactory) -> Result<Box<dyn H
         contexts,
         memory_pool,
         warm_bytes,
+        required_intake: _,
         rank_process: _,
         scanned,
         directory_lock,
