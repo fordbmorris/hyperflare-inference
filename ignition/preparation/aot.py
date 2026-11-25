@@ -134,7 +134,7 @@ class _GuardPickler(GuardsStatePickler):
         if isinstance(obj, JITFunction):
             return _deserialize_triton_kernel, (_serialize_triton_kernel(obj),)
         if (hasattr(obj, '__dict__')
-                and type(obj).__module__.startswith(('ignition.', 'b12x.'))
+                and type(obj).__module__.startswith(('ignition.', 'b12x.', 'hyperflare_recipes.'))
                 and not inspect.isclass(obj) and not isinstance(obj, (torch.Tensor, torch.nn.Module))):
             state = {key: value if id(value) in self.guard_tree_values
                      else _Missing('unguarded attribute')
