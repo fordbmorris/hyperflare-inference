@@ -561,6 +561,7 @@ impl ModelRuntime {
         let thread = thread::Builder::new()
             .name("flare-model".into())
             .spawn(move || {
+                flare_eos::prefer_high_capacity_cpus();
                 if matches!(peers, Some(crate::execution::RankPeers::Processes(_)))
                     && manifest.offload.as_ref().is_some_and(|binding| !binding.sharded())
                 {

@@ -68,6 +68,7 @@ impl ExecutionWorker {
         let thread = thread::Builder::new()
             .name("flare-execution".into())
             .spawn(move || {
+                flare_eos::prefer_high_capacity_cpus();
                 // SAFETY: The caller retains the manifest's graphs and allocations
                 // until this worker reports drain. The executor binds its streams
                 // to the declared context on this thread and has exclusive access.

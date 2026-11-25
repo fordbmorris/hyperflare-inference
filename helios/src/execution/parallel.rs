@@ -527,6 +527,7 @@ pub unsafe fn serve_rank(
     rank: usize,
     world: usize,
 ) -> Shutdown {
+    flare_eos::prefer_high_capacity_cpus();
     if !manifest.persistent_workers.is_empty() {
         return Shutdown {
             drained: true,
