@@ -412,7 +412,7 @@ source = { directory = "heliopause" }
 [[package]]
 name = "flashinfer-python"
 version = "0.7.3"
-source = { git = "https://github.com/local-inference-lab/flashinfer.git?branch=main#52fc207a4342840f2422349f9f7cbba14054195e" }
+source = { git = "https://github.com/local-inference-lab/flashinfer.git?branch=main#123e5bd3a79007d4718b2c6fa727197111ca9912" }
 dependencies = [
     { name = "apache-tvm-ffi" },
     { name = "click" },
